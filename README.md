@@ -295,6 +295,20 @@ The plugin refuses `cetrafs-device` paths like `/dev/sdX` or `/dev/dm-N`:
 the same LUN gets a different kernel name on each node (and after each
 boot), so they would mount the wrong disk or none.
 
+### The LUNs panel (PVE 9.3 and later)
+
+Datacenter -> SAN -> LUNs lists a cetrafs LUN with an empty "Used By":
+PVE fills that column only for its own storage types (a `base` volume, an
+LVM volume group, an iSCSI or NVMe over Fabrics target), and a storage
+plugin has no way to add to it. A storage added with `base` on a PVE iscsi
+storage does show there; one added with `cetrafs-device` does not.
+
+The panel enables **Wipe** for a LUN with an empty "Used By". On a node
+where the volume is mounted PVE refuses the wipe (the mount holds the
+device exclusively), but on a node that sees the LUN without mounting it
+nothing stops it, and the volume is gone for every node. With
+cetrafs-tools 0.11.1 or later the LUN's usage reads `cetrafs` there.
+
 ### Without the iSCSI storage (any block device)
 
 If the device is already there without PVE logging in to anything (FC,
