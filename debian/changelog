@@ -1,3 +1,16 @@
+pve-storage-cetrafs (0.6) unstable; urgency=medium
+
+  * A storage whose cetrafs mount has stopped (for example after the node
+    lost its paths to the LUN for too long) is brought back by itself:
+    once the device is reachable again and nothing on the node uses the
+    mount, it is unmounted and mounted again. Until then PVE shows why the
+    storage is unavailable, instead of a "mkdir ... File exists" error
+    (cetrafs/cetrafs-proxmox#4).
+  * README: the LUNs panel of PVE 9.3 does not show a cetrafs LUN as used,
+    and its Wipe button is enabled for it (cetrafs/cetrafs-proxmox#3).
+
+ -- Massimo Cetra <mcetra@gmail.com>  Wed, 16 Dec 2026 12:39:58 +0000
+
 pve-storage-cetrafs (0.5) unstable; urgency=medium
 
   * A storage is mounted once even when several tasks activate it while
