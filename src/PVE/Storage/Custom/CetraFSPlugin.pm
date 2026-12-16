@@ -137,10 +137,28 @@ sub cetrafs_device_path {
     return $scfg->{'cetrafs-device'};
 }
 
+# The configured path with its symlinks resolved, without needing the
+# directory itself to answer: on a stopped cetrafs mount every lookup there
+# fails with EIO, so realpath() of the mountpoint returned undef and a
+# stopped mount looked unmounted (the plugin then tried to mkdir it).
+sub cetrafs_mount_path {
+    my ($scfg) = @_;
+
+    my $path = $scfg->{path};
+    my $real = Cwd::realpath($path);
+    return $real if defined($real);
+
+    my ($dir, $base) = $path =~ m!^(.*)/([^/]+)/*$! or return undef;
+    $dir = Cwd::realpath($dir eq '' ? '/' : $dir);
+    return undef if !defined($dir);
+
+    return $dir eq '/' ? "/$base" : "$dir/$base";
+}
+
 sub cetrafs_is_mounted {
     my ($scfg, $mountdata) = @_;
 
-    my $path = Cwd::realpath($scfg->{path});
+    my $path = cetrafs_mount_path($scfg);
     return 0 if !defined($path);
 
     $mountdata //= PVE::ProcFSTools::parse_proc_mounts();
@@ -179,6 +197,135 @@ sub cetrafs_mount {
     run_command($cmd, errmsg => "mount error for storage '$storeid'");
 }
 
+# Kernel name (dm-6, sdb, ...) of the device the storage is mounted from,
+# found by device number in mountinfo: the name in /proc/mounts may be a
+# path that no longer resolves, and the device's /proc/fs/cetrafs directory
+# is named after the kernel name.
+sub cetrafs_mount_devname {
+    my ($scfg) = @_;
+
+    my $path = cetrafs_mount_path($scfg);
+    return undef if !defined($path);
+
+    open(my $fh, '<', '/proc/self/mountinfo') or return undef;
+    my $devno;
+    while (my $line = <$fh>) {
+        chomp $line;
+        my @f = split(/ /, $line);
+        my ($sep) = grep { $f[$_] eq '-' } 6 .. $#f;
+        next if !defined($sep) || ($f[$sep + 1] // '') ne 'cetrafs';
+        (my $mp = $f[4]) =~ s/\\([0-7]{3})/chr(oct($1))/ge;
+        $devno = $f[2] if $mp eq $path;
+    }
+    close($fh);
+    return undef if !defined($devno);
+
+    my $link = readlink("/sys/dev/block/$devno");
+    return undef if !defined($link);
+
+    return ($link =~ m!([^/]+)$!)[0];
+}
+
+# What the kernel says about a mounted storage that has STOPPED: undef if it
+# is not mounted or still running, else { dev, stopped, corruptions }. A
+# stopped mount fails every I/O with EIO until it is unmounted; the reason
+# is in /proc/fs/cetrafs/<dev>/info, which answers without device I/O.
+sub cetrafs_stopped_state {
+    my ($scfg) = @_;
+
+    my $dev = cetrafs_mount_devname($scfg);
+    return undef if !defined($dev);
+
+    open(my $fh, '<', "/proc/fs/cetrafs/$dev/info") or return undef;
+    my $info = {};
+    while (my $line = <$fh>) {
+        $info->{$1} = $2 if $line =~ /^(fenced|stopped|corruptions): (\S+)/;
+    }
+    close($fh);
+
+    return undef if ($info->{fenced} // 'no') ne 'yes';
+
+    return { dev => $dev, stopped => $info->{stopped} // '?', corruptions => $info->{corruptions} // 0 };
+}
+
+# Can I/O reach the device again? Checked from sysfs and the multipath
+# table, never by reading the device: with queue_if_no_path a read of a
+# device with no path hangs, and so would the mount.
+sub cetrafs_device_usable {
+    my ($name, $depth) = @_;
+
+    $depth //= 0;
+    my $sys = "/sys/class/block/$name";
+    return 0 if $depth > 8 || !-e $sys;
+
+    if ($name =~ /^dm-\d+$/) {
+        my $dmname = PVE::Tools::file_read_firstline("$sys/dm/name");
+        if (defined($dmname)) {
+            my $table = '';
+            eval {
+                run_command(['/sbin/dmsetup', 'status', $dmname],
+                    outfunc => sub { $table .= "$_[0]\n" }, timeout => 10);
+            };
+            # path groups list each path as "<major>:<minor> A|F <fails>"
+            return $table =~ m!\b\d+:\d+ A\b! ? 1 : 0 if $table =~ / multipath /;
+        }
+        opendir(my $dh, "$sys/slaves") or return 0;
+        my @slaves = grep { !/^\./ } readdir($dh);
+        closedir($dh);
+        return scalar(grep { cetrafs_device_usable($_, $depth + 1) } @slaves) ? 1 : 0;
+    }
+
+    # a partition's SCSI state is its disk's
+    my $state = PVE::Tools::file_read_firstline("$sys/device/state")
+        // PVE::Tools::file_read_firstline("$sys/../device/state");
+
+    return !defined($state) || $state eq 'running' ? 1 : 0;
+}
+
+# Why a mount stopped, as the 'stopped:' line in the kernel's info names it.
+my $STOP_REASON = {
+    lease => 'its lease ran out: the device could not be reached in time',
+    fenced => 'another node took over its share of the volume',
+    error => 'the device refused a write',
+    device_gone => 'the device went away',
+    corruption => 'damaged metadata was found',
+    manual => 'it was shut down by hand',
+};
+
+# Brings a stopped mount back: unmounts it, so that the caller mounts it
+# afresh -- a new registration, which waits as long as any mount after an
+# unclean departure. Done only when the device is reachable again and
+# nothing on this node still uses the mount (umount refuses a busy one; it
+# is never forced or lazy), and never for a stop that asks for a person:
+# damaged metadata, or a shutdown somebody requested. Otherwise it dies
+# with the reason, which is what PVE then shows for the storage.
+sub cetrafs_recover_stopped {
+    my ($scfg, $storeid, $state) = @_;
+
+    my $cause = $state->{stopped};
+    my $why = $STOP_REASON->{$cause} // "stop cause '$cause'";
+    my $msg = "storage '$storeid' has stopped on this node ($why) and every I/O on it fails";
+
+    die "$msg - see the kernel log, stop the guests using it, then check the volume with"
+        . " 'fsck.cetra --live' before unmounting and mounting it again\n"
+        if $cause eq 'corruption';
+    die "$msg - unmount it to bring it back\n" if !$STOP_REASON->{$cause} || $cause eq 'manual';
+    die "$msg - it is mounted again once the device '$state->{dev}' is reachable\n"
+        if !cetrafs_device_usable($state->{dev});
+
+    for (my $i = 0; $i < 16 && cetrafs_is_mounted($scfg); $i++) {
+        eval { run_command(['/bin/umount', $scfg->{path}], errmsg => 'umount error') };
+        if (my $err = $@) {
+            chomp $err;
+            die "$msg - it is mounted again once nothing on this node uses it: stop the guests"
+                . " still running on it (fuser -vm $scfg->{path}) [$err]\n";
+        }
+    }
+    die "$msg - unable to unmount it\n" if cetrafs_is_mounted($scfg);
+    warn "storage '$storeid' had stopped on this node ($why); unmounted, mounting it again\n";
+}
+
+# Storage implementation
 # Storage implementation
 
 sub on_add_hook {
@@ -201,6 +348,7 @@ sub status {
     $cache->{mountdata} //= PVE::ProcFSTools::parse_proc_mounts();
 
     return undef if !cetrafs_is_mounted($scfg, $cache->{mountdata});
+    return undef if cetrafs_stopped_state($scfg);
 
     return $class->SUPER::status($storeid, $scfg, $cache);
 }
@@ -222,13 +370,16 @@ sub activate_storage {
 
     $cache->{mountdata} //= PVE::ProcFSTools::parse_proc_mounts();
 
-    if (!cetrafs_is_mounted($scfg, $cache->{mountdata})) {
+    if (!cetrafs_is_mounted($scfg, $cache->{mountdata}) || cetrafs_stopped_state($scfg)) {
         # pvestatd, the API and guest tasks all activate the storage, and
         # neither mount(8) nor the kernel refuses a second mount of the same
         # filesystem on the same directory: the mount stacks. So the check
         # and the mount run under a per-storage lock, and the check is
         # repeated, from a fresh /proc/mounts, once the lock is held.
         PVE::Tools::lock_file(cetrafs_mount_lockfile($storeid), MOUNT_LOCK_WAIT, sub {
+            if (my $state = cetrafs_stopped_state($scfg)) {
+                cetrafs_recover_stopped($scfg, $storeid, $state);
+            }
             return if cetrafs_is_mounted($scfg);
 
             my $path = $scfg->{path};

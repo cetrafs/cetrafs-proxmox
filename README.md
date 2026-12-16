@@ -288,6 +288,8 @@ journalctl -u pvestatd --since -10min | grep -i cetra
 | `device '...' not found on node '...'` with `base` | the target does not export that LUN to this node (initiator ACL / LUN masking) | allow the node's initiator on the storage side |
 | `unable to load cetrafs kernel module` | `cetrafs-dkms` missing or not built for the running kernel | `apt install cetrafs-dkms`, check `dkms status` |
 | `mount error ...` | cetrafs refused the mount | see `dmesg`; a second mounter is refused if the LUN has no atomic COMPARE AND WRITE (step 3), or if the nodes already mounted run the volume without `nofilelock` (mounted by hand or by plugin 0.1.2 or older): unmount it on every node |
+| `storage '...' is still being mounted on this node by another task` | a mount of that storage is already running on the node; after an unclean shutdown cetrafs waits 2 minutes before it takes the node's old registration back | wait; the storage comes up when that mount finishes |
+| `storage '...' has stopped on this node (...)` | the mount stopped itself (e.g. the node lost its paths to the LUN for longer than the stale window) and fails every I/O | nothing, usually: once the device is reachable and nothing on the node uses the mount, the plugin unmounts and mounts it again by itself. If the message says the mount is in use, stop the guests that were running on it. For damaged metadata or a manual shutdown it waits for you: see the message and `dmesg` |
 
 The plugin refuses `cetrafs-device` paths like `/dev/sdX` or `/dev/dm-N`:
 the same LUN gets a different kernel name on each node (and after each
