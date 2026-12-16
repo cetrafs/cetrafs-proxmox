@@ -1,3 +1,15 @@
+pve-storage-cetrafs (0.5) unstable; urgency=medium
+
+  * A storage is mounted once even when several tasks activate it while
+    the mount is still running. A slow mount (after an unclean shutdown
+    cetrafs can wait 2 minutes) no longer ends with the volume mounted
+    several times on the same directory; a second task now reports that
+    the mount is still in progress (cetrafs/cetrafs#19).
+  * Deactivating a storage unmounts it completely, including stacked
+    mounts left by earlier versions.
+
+ -- Massimo Cetra <mcetra@gmail.com>  Wed, 16 Dec 2026 11:57:26 +0000
+
 pve-storage-cetrafs (0.4) unstable; urgency=medium
 
   * Implement storage plugin API 17, so PVE 9 no longer warns that the
