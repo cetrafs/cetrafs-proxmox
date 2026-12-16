@@ -205,20 +205,48 @@ sub status {
     return $class->SUPER::status($storeid, $scfg, $cache);
 }
 
+# How long a second activation waits for a mount already running on this
+# node before it gives up with a clear message. Kept short on purpose: a
+# cetrafs mount can take minutes (after an unclean departure it watches the
+# node's old registration for 2 minutes), and pvestatd must not stall on it.
+use constant MOUNT_LOCK_WAIT => 5;
+
+sub cetrafs_mount_lockfile {
+    my ($storeid) = @_;
+
+    return "/var/lock/pve-storage-cetrafs-$storeid.lck";
+}
+
 sub activate_storage {
     my ($class, $storeid, $scfg, $cache) = @_;
 
     $cache->{mountdata} //= PVE::ProcFSTools::parse_proc_mounts();
 
     if (!cetrafs_is_mounted($scfg, $cache->{mountdata})) {
-        my $path = $scfg->{path};
+        # pvestatd, the API and guest tasks all activate the storage, and
+        # neither mount(8) nor the kernel refuses a second mount of the same
+        # filesystem on the same directory: the mount stacks. So the check
+        # and the mount run under a per-storage lock, and the check is
+        # repeated, from a fresh /proc/mounts, once the lock is held.
+        PVE::Tools::lock_file(cetrafs_mount_lockfile($storeid), MOUNT_LOCK_WAIT, sub {
+            return if cetrafs_is_mounted($scfg);
 
-        $class->config_aware_base_mkdir($scfg, $path);
+            my $path = $scfg->{path};
 
-        die "unable to activate storage '$storeid' - directory '$path' does not exist\n"
-            if !-d $path;
+            $class->config_aware_base_mkdir($scfg, $path);
 
-        cetrafs_mount($scfg, $storeid);
+            die "unable to activate storage '$storeid' - directory '$path' does not exist\n"
+                if !-d $path;
+
+            cetrafs_mount($scfg, $storeid);
+        });
+        if (my $err = $@) {
+            die "storage '$storeid' is still being mounted on this node by another task"
+                . " - a cetrafs mount can wait minutes after an unclean shutdown (see the"
+                . " kernel log)\n"
+                if $err =~ /^can.t lock file .* got timeout/;
+            die $err;
+        }
         delete $cache->{mountdata};
     }
 
@@ -230,8 +258,13 @@ sub deactivate_storage {
 
     $cache->{mountdata} //= PVE::ProcFSTools::parse_proc_mounts();
 
-    if (cetrafs_is_mounted($scfg, $cache->{mountdata})) {
+    # A storage mounted by plugin 0.4 or older can carry several stacked
+    # mounts of the volume on its directory; one umount takes off only the
+    # top one, so repeat until the directory is free (bounded, in case
+    # something keeps mounting it).
+    for (my $i = 0; $i < 16 && cetrafs_is_mounted($scfg, $cache->{mountdata}); $i++) {
         run_command(['/bin/umount', $scfg->{path}], errmsg => 'umount error');
+        $cache->{mountdata} = PVE::ProcFSTools::parse_proc_mounts();
     }
 }
 
